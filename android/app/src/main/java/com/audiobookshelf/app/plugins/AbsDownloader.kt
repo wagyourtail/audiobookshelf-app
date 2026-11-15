@@ -132,6 +132,17 @@ class AbsDownloader : Plugin() {
     }
   }
 
+  @PluginMethod
+  fun cancelDownloadItem(call: PluginCall) {
+    val downloadItemId = call.getString("downloadItemId")
+    if (downloadItemId.isNullOrBlank()) {
+      call.resolve(JSObject("{\"error\":\"Missing downloadItemId\"}"))
+      return
+    }
+    DownloadServiceHost.cancelItem(mainActivity, downloadItemId)
+    call.resolve()
+  }
+
   private fun resolveDownloadCall(call: PluginCall, error: String?) {
     if (error == null) call.resolve()
     else call.resolve(JSObject().put("error", error))

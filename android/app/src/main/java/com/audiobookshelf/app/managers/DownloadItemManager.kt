@@ -158,23 +158,7 @@ class DownloadItemManager(
     activeCalls.values.forEach(InternalDownloadManager.DownloadHandle::cancel)
     activeCalls.clear()
     downloadItemQueue.forEach { item ->
-      item.downloadItemParts.forEach { part ->
-        File(part.destinationPath).delete()
-        if (part.moved && !part.reusedExistingFile && part.isInternalStorage) {
-          File(part.finalDestinationPath).delete()
-        } else if (part.moved && !part.reusedExistingFile) {
-          part.completedDestinationUri?.let { uri ->
-            try {
-              DocumentFile.fromSingleUri(context, Uri.parse(uri))?.delete()
-            } catch (e: Exception) {
-              AbsLogger.error(
-                      tag,
-                      "Could not delete cancelled SAF file ${part.filename}: ${e.message}"
-              )
-            }
-          }
-        }
-      }
+      item.downloadItemParts.forEach(::deletePartFiles)
       IncompleteDownloadCleanup.cancel(context, item.id)
       DeviceManager.dbManager.removeDownloadItem(item.id)
     }
@@ -182,6 +166,43 @@ class DownloadItemManager(
     reservations.clear()
     downloadItemQueue.clear()
     notifyQueueChanged()
+  }
+
+  /** Cancels a single queued download item and removes its app-owned files. */
+  @Synchronized
+  fun cancelItem(downloadItemId: String) {
+    val item = downloadItemQueue.find { it.id == downloadItemId } ?: return
+    AbsLogger.info(tag, "Cancelling download item ${item.itemTitle}")
+    item.downloadItemParts.forEach { part ->
+      activeCalls.remove(part.id)?.cancel()
+      deletePartFiles(part)
+      reservations.remove(part.destinationPath)
+    }
+    currentDownloadItemParts.removeAll { it.downloadItemId == downloadItemId }
+    finalizingItems.remove(item.id)
+    IncompleteDownloadCleanup.cancel(context, item.id)
+    DeviceManager.dbManager.removeDownloadItem(item.id)
+    downloadItemQueue.remove(item)
+    notifyQueueChanged()
+  }
+
+  /** Removes the staging and finalized app-owned files for a part being discarded. */
+  private fun deletePartFiles(part: DownloadItemPart) {
+    File(part.destinationPath).delete()
+    if (part.moved && !part.reusedExistingFile && part.isInternalStorage) {
+      File(part.finalDestinationPath).delete()
+    } else if (part.moved && !part.reusedExistingFile) {
+      part.completedDestinationUri?.let { uri ->
+        try {
+          DocumentFile.fromSingleUri(context, Uri.parse(uri))?.delete()
+        } catch (e: Exception) {
+          AbsLogger.error(
+                  tag,
+                  "Could not delete cancelled SAF file ${part.filename}: ${e.message}"
+          )
+        }
+      }
+    }
   }
 
   @Synchronized
