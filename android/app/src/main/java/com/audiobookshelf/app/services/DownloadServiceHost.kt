@@ -121,6 +121,14 @@ object DownloadServiceHost {
     }
   }
 
+  fun cancelItem(context: Context, downloadItemId: String) {
+    val queue = ensure(context)
+    scope.launch {
+      restoreJob?.join()
+      queue.cancelItem(downloadItemId)
+    }
+  }
+
   fun setNotificationStrings(
           context: Context,
           preparing: String,
