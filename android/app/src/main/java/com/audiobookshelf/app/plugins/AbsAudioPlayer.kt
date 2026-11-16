@@ -367,6 +367,16 @@ class AbsAudioPlayer : Plugin() {
   }
 
   @PluginMethod
+  fun setSkipSilence(call: PluginCall) {
+    val enabled:Boolean = call.getBoolean("value") ?: false
+
+    Handler(Looper.getMainLooper()).post {
+      playerNotificationService.setSkipSilence(enabled)
+      call.resolve()
+    }
+  }
+
+  @PluginMethod
   fun closePlayback(call: PluginCall) {
     Handler(Looper.getMainLooper()).post {
       playerNotificationService.closePlayback()
