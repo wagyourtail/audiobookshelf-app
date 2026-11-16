@@ -13,7 +13,8 @@ export default {
       downloadItemListener: null,
       completeListener: null,
       itemPartUpdateListener: null,
-      queueChangedListener: null
+      queueChangedListener: null,
+      terminalFailedToasted: {}
     }
   },
   computed: {
@@ -72,6 +73,11 @@ export default {
 
       downloadItem.itemProgress = 0
       downloadItem.episodes = downloadItem.downloadItemParts.filter((dip) => dip.episode).map((dip) => dip.episode)
+
+      if (downloadItem.hasTerminalFailure && !this.terminalFailedToasted[downloadItem.id]) {
+        this.terminalFailedToasted[downloadItem.id] = true
+        this.$toast.error(this.$getString('MessageDownloadFailed', [downloadItem.itemTitle]))
+      }
 
       this.$store.commit('globals/addUpdateItemDownload', downloadItem)
     },

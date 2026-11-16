@@ -136,7 +136,9 @@ export const mutations = {
     state.itemDownloads = state.itemDownloads.filter((i) => i.id != id)
   },
   clearItemDownloads(state) {
-    state.itemDownloads = []
+    // Keep terminal-failed items visible — they have no work left but the
+    // user still needs to see and resolve them (retry or remove)
+    state.itemDownloads = state.itemDownloads.filter((i) => i.hasTerminalFailure)
   },
   setBookshelfListView(state, val) {
     state.bookshelfListView = val
