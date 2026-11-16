@@ -8,6 +8,13 @@
     </div>
 
     <div v-if="!isIos" class="w-full max-w-full px-2 py-2">
+      <div class="flex items-center px-2 py-4">
+        <div class="flex-grow pr-2">
+          <p class="text-sm">{{ $strings.LabelInternalAppStorage }}</p>
+          <p v-if="internalStorageInUse" class="text-xs text-fg-muted mt-1">{{ $strings.LabelInternalAppStorageInUse }}</p>
+        </div>
+        <ui-toggle-switch v-model="showInternalStorage" :disabled="internalStorageInUse && showInternalStorage" />
+      </div>
       <template v-for="folder in localFolders">
         <nuxt-link :to="`/localMedia/folders/${folder.id}`" :key="folder.id" class="flex items-center px-2 py-4 bg-primary rounded-md border-bg mb-1">
           <span class="material-symbols fill text-xl text-yellow-400">folder</span>
@@ -64,6 +71,17 @@ export default {
   computed: {
     isIos() {
       return this.$platform === 'ios'
+    },
+    internalStorageInUse() {
+      return this.localLibraryItems.some((item) => item.folderId?.startsWith('internal-'))
+    },
+    showInternalStorage: {
+      get() {
+        return this.$store.getters['user/getUserSetting']('showInternalStorageOption') !== false
+      },
+      set(val) {
+        this.$store.dispatch('user/updateUserSettings', { showInternalStorageOption: val })
+      }
     }
   },
   methods: {

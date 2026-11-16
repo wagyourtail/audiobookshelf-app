@@ -635,20 +635,27 @@ export default {
       if (!localFolder) {
         const localFolders = (await this.$db.getLocalFolders()) || []
         console.log('Local folders loaded', localFolders.length)
+        const showInternal = this.$store.getters['user/getUserSetting']('showInternalStorageOption') !== false
         const foldersWithMediaType = localFolders.filter((lf) => {
           console.log('Checking local folder', lf.mediaType)
-          return lf.mediaType == this.mediaType
+          return lf.mediaType == this.mediaType && (showInternal || !lf.id.startsWith('internal-'))
         })
+        if (showInternal && !foldersWithMediaType.some((lf) => lf.id === `internal-${this.mediaType}`)) {
+          foldersWithMediaType.push({
+            id: `internal-${this.mediaType}`,
+            name: this.$strings.LabelInternalAppStorage,
+            mediaType: this.mediaType
+          })
+        }
         console.log('Folders with media type', this.mediaType, foldersWithMediaType.length)
-        const internalStorageFolder = foldersWithMediaType.find((f) => f.id === `internal-${this.mediaType}`)
-        if (!foldersWithMediaType.length) {
+        if (foldersWithMediaType.length === 1) {
+          localFolder = foldersWithMediaType[0]
+        } else if (!foldersWithMediaType.length) {
           localFolder = {
             id: `internal-${this.mediaType}`,
             name: this.$strings.LabelInternalAppStorage,
             mediaType: this.mediaType
           }
-        } else if (foldersWithMediaType.length === 1 && internalStorageFolder) {
-          localFolder = internalStorageFolder
         } else {
           this.$store.commit('globals/showSelectLocalFolderModal', {
             mediaType: this.mediaType,
