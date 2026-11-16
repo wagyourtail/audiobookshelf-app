@@ -11,6 +11,8 @@ export const state = () => ({
     mobileOrderDesc: true,
     mobileFilterBy: 'all',
     playbackRate: 1,
+    skipSilence: false,
+    showInternalStorageOption: true,
     collapseSeries: false,
     collapseBookSeries: false,
     podcastEpisodesOrderBy: 'publishedAt',

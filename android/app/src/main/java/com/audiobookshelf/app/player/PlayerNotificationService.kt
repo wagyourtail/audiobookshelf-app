@@ -410,6 +410,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
                     .setContentType(C.AUDIO_CONTENT_TYPE_SPEECH)
                     .build()
     mPlayer.setAudioAttributes(audioAttributes, true)
+    mPlayer.setSkipSilenceEnabled(mediaManager.getSavedSkipSilence())
 
     // attach player to playerNotificationManager
     playerNotificationManager.setPlayer(mPlayer)
@@ -1022,6 +1023,12 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
 
     // Refresh Android Auto actions
     mediaProgressSyncer.currentPlaybackSession?.let { setMediaSessionConnectorCustomActions(it) }
+  }
+
+  /** Applies the user skip-silence setting to the local ExoPlayer; has no effect on cast. */
+  fun setSkipSilence(enabled: Boolean) {
+    mediaManager.userSettingsSkipSilence = enabled
+    mPlayer.setSkipSilenceEnabled(enabled)
   }
 
   fun closePlayback(calledOnError: Boolean? = false) {
