@@ -1,6 +1,6 @@
 <template>
   <div>
-    <app-audio-player ref="audioPlayer" :bookmarks="bookmarks" :sleep-timer-running="isSleepTimerRunning" :sleep-time-remaining="sleepTimeRemaining" :serverLibraryItemId="serverLibraryItemId" @selectPlaybackSpeed="showPlaybackSpeedModal = true" @updateTime="(t) => (currentTime = t)" @showSleepTimer="showSleepTimer" @showBookmarks="showBookmarks" />
+    <app-audio-player ref="audioPlayer" :bookmarks="bookmarks" :sleep-timer-running="isSleepTimerRunning" :sleep-time-remaining="sleepTimeRemaining" :serverLibraryItemId="serverLibraryItemId" @selectPlaybackSpeed="showPlaybackSpeedModal = true" @updateTime="handlePlayerTimeUpdate" @showSleepTimer="showSleepTimer" @showBookmarks="showBookmarks" @playbackEnded="handlePlaybackEnded" @playNextQueueItem="handlePlaybackEnded" @playPreviousQueueItem="playPreviousQueueItem" />
 
     <modals-playback-speed-modal v-model="showPlaybackSpeedModal" :playback-rate.sync="playbackSpeed" @update:playbackRate="updatePlaybackSpeed" @change="changePlaybackSpeed" />
     <modals-sleep-timer-modal v-model="showSleepTimerModal" :current-time="sleepTimeRemaining" :sleep-timer-running="isSleepTimerRunning" :current-end-of-chapter-time="currentEndOfChapterTime" :is-auto="isAutoSleepTimer" @change="selectSleepTimeout" @cancel="cancelSleepTimer" @increase="increaseSleepTimer" @decrease="decreaseSleepTimer" />
@@ -12,6 +12,7 @@
 import { AbsAudioPlayer, AbsLogger } from '@/plugins/capacitor'
 import { Dialog } from '@capacitor/dialog'
 import CellularPermissionHelpers from '@/mixins/cellularPermissionHelpers'
+import { createBookQueueItem, findRemainingUnfinishedSeriesBooks, getSeriesEntryForItem } from '@/utils/playbackQueue'
 
 export default {
   data() {
@@ -37,7 +38,14 @@ export default {
       sleepInterval: null,
       currentEndOfChapterTime: 0,
       serverLibraryItemId: null,
-      serverEpisodeId: null
+      serverEpisodeId: null,
+      isAdvancingPlaybackQueue: false,
+      implicitNextUpdateTimeout: null,
+      implicitNextUpdateToken: 0,
+      implicitNextUpdatePromise: null,
+      implicitNextUpdateQueued: false,
+      playbackHistory: [],
+      playbackSessionTimes: {}
     }
   },
   mixins: [CellularPermissionHelpers],
@@ -51,9 +59,440 @@ export default {
     },
     currentPlaybackSession() {
       return this.$store.state.currentPlaybackSession
+    },
+    playbackQueueItems() {
+      return this.$store.state.playerQueue.items
+    },
+    nativePlaybackQueueItems() {
+      return [...this.playbackQueueItems, ...this.$store.state.playerQueue.implicitItems]
+    },
+    mediaProgressFinishedSignature() {
+      const serverProgress = this.$store.state.user.user?.mediaProgress || []
+      const localProgress = this.$store.state.globals.localMediaProgress || []
+      const serverFinished = serverProgress.filter((progress) => progress?.isFinished).map((progress) => `s:${progress.libraryItemId}:${progress.episodeId || ''}`)
+      const localFinished = localProgress.filter((progress) => progress?.isFinished).map((progress) => `l:${progress.localLibraryItemId}:${progress.localEpisodeId || ''}`)
+      return [...serverFinished, ...localFinished].join('|')
+    },
+    networkConnected() {
+      return this.$store.state.networkConnected
+    },
+    currentServerAddress() {
+      return this.$store.getters['user/getServerAddress']
+    }
+  },
+  watch: {
+    currentPlaybackSession(playbackSession, previousPlaybackSession) {
+      if (playbackSession) this.removeStartedPlaybackQueueEntry(playbackSession)
+      if (playbackSession?.id !== previousPlaybackSession?.id) this.recordPlaybackHistoryItem(previousPlaybackSession)
+      this.scheduleImplicitNextUpdate()
+    },
+    playbackQueueItems() {
+      this.scheduleImplicitNextUpdate()
+    },
+    nativePlaybackQueueItems() {
+      this.syncNativePlaybackQueueItems()
+    },
+    mediaProgressFinishedSignature() {
+      this.scheduleImplicitNextUpdate()
+    },
+    networkConnected() {
+      this.scheduleImplicitNextUpdate()
+    },
+    currentServerAddress() {
+      this.scheduleImplicitNextUpdate()
     }
   },
   methods: {
+    scheduleImplicitNextUpdate() {
+      if (this.implicitNextUpdateTimeout) clearTimeout(this.implicitNextUpdateTimeout)
+      this.implicitNextUpdateTimeout = setTimeout(() => {
+        this.implicitNextUpdateTimeout = null
+        this.updateImplicitNext()
+      }, 150)
+    },
+    /** Tracks the latest playback position for each in-memory playback session. */
+    handlePlayerTimeUpdate(currentTime) {
+      this.currentTime = currentTime
+      const playbackSessionId = this.currentPlaybackSession?.id
+      if (playbackSessionId) this.playbackSessionTimes[playbackSessionId] = currentTime
+    },
+    /** Removes an explicit queue entry once its item starts by any playback path, including native fallback. */
+    removeStartedPlaybackQueueEntry(playbackSession) {
+      const serverLibraryItemId = playbackSession.libraryItemId && !playbackSession.libraryItemId.startsWith('local') ? playbackSession.libraryItemId : playbackSession.localLibraryItem?.libraryItemId || playbackSession.libraryItem?.id || null
+      const localLibraryItemId = playbackSession.localLibraryItem?.id || (playbackSession.libraryItemId?.startsWith('local') ? playbackSession.libraryItemId : null)
+      this.$store.dispatch('playerQueue/removeMatchingItem', { serverLibraryItemId, localLibraryItemId })
+    },
+    /** Creates the minimal queue reference needed to restart a previous book. */
+    createPlaybackSessionQueueRef(playbackSession) {
+      if (!playbackSession || playbackSession.mediaType !== 'book') return null
+      const serverLibraryItemId = playbackSession.libraryItemId && !playbackSession.libraryItemId.startsWith('local') ? playbackSession.libraryItemId : playbackSession.localLibraryItem?.libraryItemId || playbackSession.libraryItem?.id || null
+      const localLibraryItemId = playbackSession.localLibraryItem?.id || (playbackSession.libraryItemId?.startsWith('local') ? playbackSession.libraryItemId : null)
+      if (!serverLibraryItemId && !localLibraryItemId) return null
+      const rememberedTime = this.playbackSessionTimes[playbackSession.id]
+      return { serverLibraryItemId, localLibraryItemId, currentTime: Number.isFinite(rememberedTime) ? rememberedTime : playbackSession.currentTime }
+    },
+    /** Records recently played books in memory for queue-based previous-book navigation. */
+    recordPlaybackHistoryItem(playbackSession) {
+      const queueRef = this.createPlaybackSessionQueueRef(playbackSession)
+      if (!queueRef) return
+      const lastItem = this.playbackHistory[this.playbackHistory.length - 1]
+      if (lastItem && lastItem.serverLibraryItemId === queueRef.serverLibraryItemId && lastItem.localLibraryItemId === queueRef.localLibraryItemId) {
+        lastItem.currentTime = queueRef.currentTime
+        return
+      }
+      this.playbackHistory.push(queueRef)
+      if (this.playbackHistory.length > 25) this.playbackHistory.shift()
+    },
+    /** Starts the most recently played book, using queue history rather than series order. */
+    async playPreviousQueueItem() {
+      const previousItem = this.playbackHistory.pop()
+      if (!previousItem) return
+
+      let libraryItemId = previousItem.serverLibraryItemId
+      if (previousItem.localLibraryItemId) {
+        try {
+          if (await this.$db.getLocalLibraryItem(previousItem.localLibraryItemId)) {
+            libraryItemId = previousItem.localLibraryItemId
+          }
+        } catch (error) {
+          console.error('[playerQueue] Failed to validate previous local item', error)
+        }
+      }
+      if (!libraryItemId) return
+
+      const payload = { libraryItemId }
+      if (libraryItemId === previousItem.localLibraryItemId && previousItem.serverLibraryItemId) {
+        payload.serverLibraryItemId = previousItem.serverLibraryItemId
+      }
+      if (Number.isFinite(previousItem.currentTime)) {
+        payload.startTime = previousItem.currentTime
+      }
+      await this.playLibraryItem(payload)
+    },
+    /** Mirrors the effective queue into the native service for screen-off continuation. */
+    syncNativePlaybackQueueItems() {
+      const items = this.nativePlaybackQueueItems.map((item) => ({
+        serverLibraryItemId: item.serverLibraryItemId || null,
+        localLibraryItemId: item.localLibraryItemId || null
+      }))
+      AbsAudioPlayer.setPlaybackQueueItems({ items }).catch((error) => {
+        console.error('[playerQueue] Failed to sync native queue items', error)
+      })
+    },
+    getCurrentServerLibraryItemId() {
+      const playbackSession = this.currentPlaybackSession
+      if (!playbackSession) return null
+      if (playbackSession.libraryItemId && !playbackSession.libraryItemId.startsWith('local')) return playbackSession.libraryItemId
+      return playbackSession.localLibraryItem?.libraryItemId || playbackSession.libraryItem?.id || null
+    },
+    getCurrentSeriesEntries() {
+      const playbackSession = this.currentPlaybackSession
+      const series = playbackSession?.mediaMetadata?.series || playbackSession?.libraryItem?.media?.metadata?.series || playbackSession?.localLibraryItem?.media?.metadata?.series
+      if (!series) return []
+      return Array.isArray(series) ? series.filter((entry) => entry?.id) : series.id ? [series] : []
+    },
+    /**
+     * Returns the item whose series should generate the implicit continuation.
+     * Explicit queue entries are authoritative, so the last explicit entry becomes the anchor;
+     * otherwise the currently playing book is the anchor.
+     *
+     * @returns {Object|null} Series continuation context
+     */
+    getImplicitSeriesContext() {
+      const lastQueueItem = this.playbackQueueItems[this.playbackQueueItems.length - 1]
+      if (lastQueueItem) {
+        if (!lastQueueItem.seriesId || lastQueueItem.seriesSequence === null || lastQueueItem.seriesSequence === undefined) return null
+        return {
+          seriesEntry: {
+            id: lastQueueItem.seriesId,
+            sequence: lastQueueItem.seriesSequence,
+            libraryId: lastQueueItem.seriesLibraryId || lastQueueItem.libraryId || null
+          },
+          currentServerLibraryItemId: lastQueueItem.serverLibraryItemId || null,
+          serverAddress: lastQueueItem.serverAddress || null
+        }
+      }
+
+      const playbackSession = this.currentPlaybackSession
+      if (!playbackSession || playbackSession.mediaType !== 'book') return null
+      const seriesEntry = this.getCurrentSeriesEntries().find((entry) => entry?.id && entry.sequence !== null && entry.sequence !== undefined)
+      if (!seriesEntry) return null
+      return {
+        seriesEntry,
+        currentServerLibraryItemId: this.getCurrentServerLibraryItemId(),
+        serverAddress: playbackSession.serverAddress || null
+      }
+    },
+    /**
+     * Fetches a library item as a fallback when the playback session does not carry series metadata.
+     *
+     * @returns {Promise<Object|null>} Series continuation context
+     */
+    async resolveSeriesContextFromServerItem(serverLibraryItemId, serverAddress) {
+      if (!serverLibraryItemId) return null
+      const libraryItem = await this.$nativeHttp.get(`/api/items/${serverLibraryItemId}?expanded=1`).catch((error) => {
+        console.error('[playerQueue] Failed to fetch queue anchor item', error)
+        return null
+      })
+      const series = libraryItem?.media?.metadata?.series
+      const firstSeriesEntry = Array.isArray(series) ? series[0] : series
+      if (!firstSeriesEntry?.id) return null
+      const seriesEntry = getSeriesEntryForItem(libraryItem, firstSeriesEntry.id)
+      if (!seriesEntry || seriesEntry.sequence === null || seriesEntry.sequence === undefined) return null
+      return {
+        seriesEntry: { ...seriesEntry, libraryId: seriesEntry.libraryId || libraryItem.libraryId || null },
+        currentServerLibraryItemId: serverLibraryItemId,
+        serverAddress: serverAddress || null
+      }
+    },
+    /**
+     * Fetches all books in a series using the library items endpoint. The series endpoint itself
+     * does not include its books.
+     *
+     * @param {Object} series - Series object containing id and libraryId
+     * @returns {Promise<Array|null>} Series library items, or null when the lookup fails
+     */
+    async fetchSeriesBooks(series) {
+      if (!series?.id || !series?.libraryId) return []
+
+      const books = []
+      const limit = 100
+      let page = 0
+      let total = Infinity
+
+      while (books.length < total && page < 25) {
+        const searchParams = new URLSearchParams()
+        searchParams.set('filter', `series.${this.$encode(series.id)}`)
+        searchParams.set('limit', String(limit))
+        searchParams.set('page', String(page))
+        searchParams.set('minified', '1')
+
+        const payload = await this.$nativeHttp.get(`/api/libraries/${series.libraryId}/items?${searchParams}`).catch((error) => {
+          console.error('[playerQueue] Failed to fetch series books', error)
+          return null
+        })
+        if (!payload?.results) return null
+
+        books.push(...payload.results)
+        total = payload.total ?? books.length
+        page += 1
+      }
+
+      return books
+    },
+    /**
+     * Resolves remaining downloaded books in a series using only local library data.
+     * This is the offline fallback when series data cannot be fetched from the server.
+     *
+     * @param {Object} seriesEntry - Current book series entry
+     * @returns {Promise<Array>} Remaining local library items in series order
+     */
+    async findLocalSeriesRemainingBooks(seriesEntry) {
+      let localLibraryItems = []
+      try {
+        localLibraryItems = (await this.$db.getLocalLibraryItems('book')) || []
+      } catch (error) {
+        console.error('[playerQueue] Failed to load local series books', error)
+        return []
+      }
+
+      const seriesBooks = localLibraryItems.filter((libraryItem) => getSeriesEntryForItem(libraryItem, seriesEntry.id))
+      return findRemainingUnfinishedSeriesBooks(
+        { id: seriesEntry.id, books: seriesBooks },
+        {
+          currentSequence: seriesEntry.sequence,
+          isBookFinished: (book) => !!this.$store.getters['globals/getLocalMediaProgressById'](book.id)?.isFinished
+        }
+      )
+    },
+    /**
+     * Resolves the visible automatic series continuation for the current book.
+     * Concurrent callers share the same update, and a final update runs when state changes mid-flight.
+     * The result is intentionally not persisted because it is derived state.
+     *
+     * @returns {Promise<Object|null>} Resolved implicit queue item
+     */
+    updateImplicitNext() {
+      if (this.implicitNextUpdatePromise) {
+        this.implicitNextUpdateQueued = true
+        return this.implicitNextUpdatePromise
+      }
+
+      const updatePromise = (async () => {
+        let queueItem = null
+        do {
+          this.implicitNextUpdateQueued = false
+          queueItem = await this.resolveImplicitNext()
+        } while (this.implicitNextUpdateQueued)
+        return queueItem
+      })().finally(() => {
+        this.implicitNextUpdatePromise = null
+        this.implicitNextUpdateQueued = false
+      })
+
+      this.implicitNextUpdatePromise = updatePromise
+      return updatePromise
+    },
+    /**
+     * Performs the series continuation lookup for the current playback session.
+     *
+     * @returns {Promise<Object|null>} First resolved implicit queue item
+     */
+    async resolveImplicitNext() {
+      const updateToken = ++this.implicitNextUpdateToken
+      const finishUpdate = (queueItems) => {
+        if (updateToken !== this.implicitNextUpdateToken) return null
+        const items = Array.isArray(queueItems) ? queueItems.filter(Boolean) : []
+        this.$store.commit('playerQueue/setImplicitItems', items)
+        return items[0] || null
+      }
+
+      try {
+        let seriesContext = this.getImplicitSeriesContext()
+        if (!seriesContext) {
+          const lastQueueItem = this.playbackQueueItems[this.playbackQueueItems.length - 1]
+          const fallbackServerItemId = lastQueueItem?.serverLibraryItemId || this.getCurrentServerLibraryItemId()
+          const fallbackServerAddress = lastQueueItem?.serverAddress || this.currentPlaybackSession?.serverAddress || null
+          seriesContext = await this.resolveSeriesContextFromServerItem(fallbackServerItemId, fallbackServerAddress)
+          if (updateToken !== this.implicitNextUpdateToken) return null
+        }
+        if (!seriesContext) {
+          return finishUpdate([])
+        }
+
+        const seriesEntry = seriesContext.seriesEntry
+        const currentServerLibraryItemId = seriesContext.currentServerLibraryItemId
+        const currentServerAddress = this.$store.getters['user/getServerAddress']
+        const canUseServer = !!currentServerLibraryItemId && !!currentServerAddress && (!seriesContext.serverAddress || seriesContext.serverAddress === currentServerAddress)
+
+        let remainingBooks = []
+        let usingLocalBooks = false
+        let serverSeriesResolved = false
+
+        if (canUseServer) {
+          const series = await this.$nativeHttp.get(`/api/series/${seriesEntry.id}`).catch((error) => {
+            console.error('[playerQueue] Failed to fetch series', error)
+            return null
+          })
+          if (updateToken !== this.implicitNextUpdateToken) return null
+
+          if (series) {
+            const seriesBooks = Array.isArray(series.books) && series.books.length ? series.books : await this.fetchSeriesBooks({ ...series, libraryId: series.libraryId || seriesEntry.libraryId })
+            if (updateToken !== this.implicitNextUpdateToken) return null
+
+            if (seriesBooks) serverSeriesResolved = true
+            remainingBooks = seriesBooks
+              ? findRemainingUnfinishedSeriesBooks(
+                  { ...series, books: seriesBooks },
+                  {
+                    currentServerLibraryItemId,
+                    currentSequence: seriesEntry.sequence,
+                    isBookFinished: (book) => {
+                      const serverProgress = this.$store.getters['user/getUserMediaProgress'](book.id)
+                      const localProgress = this.$store.getters['globals/getLocalMediaProgressByServerItemId'](book.id)
+                      return !!serverProgress?.isFinished || !!localProgress?.isFinished
+                    }
+                  }
+                )
+              : []
+          }
+        }
+
+        if (!remainingBooks.length && !serverSeriesResolved) {
+          remainingBooks = await this.findLocalSeriesRemainingBooks(seriesEntry)
+          usingLocalBooks = true
+          if (updateToken !== this.implicitNextUpdateToken) return null
+        }
+
+        if (!remainingBooks.length) return finishUpdate([])
+
+        let localItemsByServerId = {}
+        if (!usingLocalBooks) {
+          try {
+            const localLibraryItems = (await this.$db.getLocalLibraryItems('book')) || []
+            localItemsByServerId = Object.fromEntries(localLibraryItems.filter((item) => item?.libraryItemId).map((item) => [item.libraryItemId, item]))
+          } catch (error) {
+            console.error('[playerQueue] Failed to check for local series books', error)
+          }
+          if (updateToken !== this.implicitNextUpdateToken) return null
+        }
+
+        const queueItems = []
+        for (const book of remainingBooks) {
+          const localLibraryItem = usingLocalBooks ? book : localItemsByServerId[book.id] || null
+
+          const nextBookSeriesEntry = getSeriesEntryForItem(book, seriesEntry.id) || seriesEntry
+          const queueItem = createBookQueueItem(book, {
+            localLibraryItem,
+            serverAddress: currentServerAddress,
+            serverConnectionConfigId: this.$store.getters['user/getServerConnectionConfigId'],
+            implicit: true,
+            series: nextBookSeriesEntry
+          })
+          if (queueItem) queueItems.push(queueItem)
+        }
+
+        return finishUpdate(queueItems)
+      } catch (error) {
+        console.error('[playerQueue] Failed to resolve next series book', error)
+        return finishUpdate([])
+      }
+    },
+    /**
+     * Starts the next explicit queue item, or the implicit series continuation when the queue is empty.
+     */
+    async handlePlaybackEnded() {
+      if (this.isAdvancingPlaybackQueue) return
+      if (!this.currentPlaybackSession || this.currentPlaybackSession.mediaType !== 'book') return
+
+      await AbsLogger.info({ tag: 'AudioPlayerContainer', message: `handlePlaybackEnded: Received playback end for session ${this.currentPlaybackSession.id}` })
+      this.isAdvancingPlaybackQueue = true
+      try {
+        const explicitQueueItem = this.playbackQueueItems[0] || null
+        let nextQueueItem = explicitQueueItem || this.$store.state.playerQueue.implicitItems[0]
+        if (!nextQueueItem && !explicitQueueItem) {
+          nextQueueItem = await this.updateImplicitNext()
+        }
+        if (!nextQueueItem) {
+          await AbsLogger.info({ tag: 'AudioPlayerContainer', message: 'handlePlaybackEnded: No explicit queue item or next series book available' })
+          return
+        }
+
+        let localLibraryItem = null
+        if (nextQueueItem.localLibraryItemId) {
+          try {
+            localLibraryItem = await this.$db.getLocalLibraryItem(nextQueueItem.localLibraryItemId)
+          } catch (error) {
+            console.error('[playerQueue] Failed to validate queued local item', error)
+          }
+        }
+
+        const useLocalCopy = !!localLibraryItem
+        const libraryItemId = useLocalCopy ? nextQueueItem.localLibraryItemId : nextQueueItem.serverLibraryItemId
+        if (!libraryItemId) {
+          if (explicitQueueItem) await this.$store.dispatch('playerQueue/removeItem', explicitQueueItem.id)
+          return
+        }
+
+        if (!useLocalCopy) {
+          const currentServerAddress = this.$store.getters['user/getServerAddress']
+          const currentServerConnectionConfigId = this.$store.getters['user/getServerConnectionConfigId']
+          if (!currentServerAddress || (nextQueueItem.serverAddress && nextQueueItem.serverAddress !== currentServerAddress)) return
+          if (nextQueueItem.serverConnectionConfigId && currentServerConnectionConfigId && nextQueueItem.serverConnectionConfigId !== currentServerConnectionConfigId) return
+        }
+
+        const payload = { libraryItemId }
+        if (useLocalCopy && nextQueueItem.serverLibraryItemId) {
+          payload.serverLibraryItemId = nextQueueItem.serverLibraryItemId
+        }
+        const started = await this.playLibraryItem(payload)
+        if (started && explicitQueueItem) {
+          await this.$store.dispatch('playerQueue/removeItem', explicitQueueItem.id)
+        }
+      } finally {
+        this.isAdvancingPlaybackQueue = false
+      }
+    },
     showBookmarks() {
       this.showBookmarksModal = true
     },
@@ -204,7 +643,7 @@ export default {
         const hasPermission = await this.checkCellularPermission('streaming')
         if (!hasPermission) {
           this.$store.commit('setPlayerDoneStartingPlayback')
-          return
+          return false
         }
       }
 
@@ -220,7 +659,7 @@ export default {
         })
         if (!value) {
           this.$store.commit('setPlayerDoneStartingPlayback')
-          return
+          return false
         }
       }
 
@@ -233,8 +672,12 @@ export default {
         } else if (this.$refs.audioPlayer) {
           this.$refs.audioPlayer.play()
         }
+        await this.$store.dispatch('playerQueue/removeMatchingItem', {
+          serverLibraryItemId: isLocal ? serverLibraryItemId : libraryItemId,
+          localLibraryItemId: isLocal ? libraryItemId : null
+        })
         this.$store.commit('setPlayerDoneStartingPlayback')
-        return
+        return true
       }
 
       this.serverLibraryItemId = null
@@ -248,32 +691,39 @@ export default {
       console.log('Called playLibraryItem', libraryItemId)
       const preparePayload = { libraryItemId, episodeId, playWhenReady: startWhenReady, playbackRate }
       if (startTime !== undefined && startTime !== null) preparePayload.startTime = startTime
-      AbsAudioPlayer.prepareLibraryItem(preparePayload)
-        .then((data) => {
-          if (data.error) {
-            const errorMsg = data.error || 'Failed to play'
-            this.$toast.error(errorMsg)
-          } else {
-            console.log('Library item play response', JSON.stringify(data))
-            if (!libraryItemId.startsWith('local')) {
-              this.serverLibraryItemId = libraryItemId
-            } else {
-              this.serverLibraryItemId = serverLibraryItemId
-            }
-            if (episodeId && !episodeId.startsWith('local')) {
-              this.serverEpisodeId = episodeId
-            } else {
-              this.serverEpisodeId = serverEpisodeId
-            }
-          }
+
+      try {
+        const data = await AbsAudioPlayer.prepareLibraryItem(preparePayload)
+        if (data.error) {
+          const errorMsg = data.error || 'Failed to play'
+          this.$toast.error(errorMsg)
+          return false
+        }
+
+        console.log('Library item play response', JSON.stringify(data))
+        if (!libraryItemId.startsWith('local')) {
+          this.serverLibraryItemId = libraryItemId
+        } else {
+          this.serverLibraryItemId = serverLibraryItemId
+        }
+        if (episodeId && !episodeId.startsWith('local')) {
+          this.serverEpisodeId = episodeId
+        } else {
+          this.serverEpisodeId = serverEpisodeId
+        }
+
+        await this.$store.dispatch('playerQueue/removeMatchingItem', {
+          serverLibraryItemId: isLocal ? serverLibraryItemId : libraryItemId,
+          localLibraryItemId: isLocal ? libraryItemId : null
         })
-        .catch((error) => {
-          console.error('Failed', error)
-          this.$toast.error('Failed to play')
-        })
-        .finally(() => {
-          this.$store.commit('setPlayerDoneStartingPlayback')
-        })
+        return true
+      } catch (error) {
+        console.error('Failed', error)
+        this.$toast.error('Failed to play')
+        return false
+      } finally {
+        this.$store.commit('setPlayerDoneStartingPlayback')
+      }
     },
     pauseItem() {
       if (this.$refs.audioPlayer && this.$refs.audioPlayer.isPlaying) {
@@ -436,6 +886,11 @@ export default {
     }
   },
   async mounted() {
+    this.$store.dispatch('playerQueue/load').then(() => {
+      this.scheduleImplicitNextUpdate()
+      this.syncNativePlaybackQueueItems()
+    })
+
     this.onLocalMediaProgressUpdateListener = await AbsAudioPlayer.addListener('onLocalMediaProgressUpdate', this.onLocalMediaProgressUpdate)
     this.onSleepTimerEndedListener = await AbsAudioPlayer.addListener('onSleepTimerEnded', this.onSleepTimerEnded)
     this.onSleepTimerSetListener = await AbsAudioPlayer.addListener('onSleepTimerSet', this.onSleepTimerSet)
@@ -455,6 +910,8 @@ export default {
     this.$eventBus.$on('socket-reconnected', this.socketReconnected)
   },
   beforeDestroy() {
+    if (this.implicitNextUpdateTimeout) clearTimeout(this.implicitNextUpdateTimeout)
+    this.implicitNextUpdateToken++
     this.onLocalMediaProgressUpdateListener?.remove()
     this.onSleepTimerEndedListener?.remove()
     this.onSleepTimerSetListener?.remove()

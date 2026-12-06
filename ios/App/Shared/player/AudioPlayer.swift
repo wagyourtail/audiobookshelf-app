@@ -22,6 +22,7 @@ enum PlayerStatus: Int {
     case uninitialized = -1
     case paused = 0
     case playing = 1
+    case ended = 2
 }
 
 class AudioPlayer: NSObject {
@@ -45,6 +46,7 @@ class AudioPlayer: NSObject {
     private var queueItemStatusObserver:NSKeyValueObservation?
     
     private var isRebuildingQueue = false
+    private var isDestroying = false
     
     // Sleep timer values
     internal var sleepTimeChapterStopAt: Double?
@@ -136,6 +138,9 @@ class AudioPlayer: NSObject {
     }
     
     public func destroy() {
+        guard !self.isDestroying else { return }
+        self.isDestroying = true
+
         // Pause is not synchronous causing this error on below lines:
         // AVAudioSession_iOS.mm:1206  Deactivating an audio session that has running I/O. All I/O should be stopped or paused prior to deactivating the audio session
         // It is related to L79 `AVAudioSession.sharedInstance().setActive(false)`
@@ -551,6 +556,8 @@ class AudioPlayer: NSObject {
             return PlayerState.buffering
         case .paused, .playing:
             return PlayerState.ready
+        case .ended:
+            return PlayerState.ended
         }
     }
 
@@ -808,12 +815,16 @@ class AudioPlayer: NSObject {
     public override func observeValue(forKeyPath keyPath: String?, of object: Any?, change: [NSKeyValueChangeKey : Any]?, context: UnsafeMutableRawPointer?) {
         if context == &playerContext {
             if keyPath == #keyPath(AVPlayer.currentItem) {
+                if audioPlayer.currentItem == nil && audioPlayer.items().isEmpty && !self.isRebuildingQueue && !self.isDestroying {
+                   self.status = .ended
+                }
+
                 NotificationCenter.default.post(name: NSNotification.Name(PlayerEvents.update.rawValue), object: nil)
                 AbsLogger.info(message:"WARNING: Item ended")
 
                 if audioPlayer.currentItem == nil {
                    // if the queue is rebuilding, we expect the current item may be nil
-                   if self.isRebuildingQueue {
+                   if self.isRebuildingQueue || self.isDestroying {
                      return
                    }
                    AbsLogger.info(message:"Player ended or next item is nil, marking ended")
