@@ -255,6 +255,7 @@
   "LabelShakeSensitivity": "Shake sensitivity",
   "LabelShowAll": "Show All",
   "LabelSize": "Size",
+  "LabelSkipSilence": "Skip silence",
   "LabelSleepTimer": "Sleep timer",
   "LabelSleepTimerAlmostDoneChime": "Play a chime when almost finished",
   "LabelSleepTimerAlmostDoneChimeHelp": "Play a chime when the sleep timer has 30 seconds remaining",

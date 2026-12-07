@@ -234,6 +234,15 @@ export default {
             value: 'scale_elapsed_time',
             icon: this.playerSettings.scaleElapsedTimeBySpeed ? 'check_box' : 'check_box_outline_blank'
           },
+          ...(this.$platform !== 'ios'
+            ? [
+                {
+                  text: this.$strings.LabelSkipSilence,
+                  value: 'skip_silence',
+                  icon: this.skipSilenceEnabled ? 'check_box' : 'check_box_outline_blank'
+                }
+              ]
+            : []),
           {
             text: this.playerSettings.lockUi ? this.$strings.LabelUnlockPlayer : this.$strings.LabelLockPlayer,
             value: 'lock',
@@ -295,6 +304,9 @@ export default {
     },
     showCastBtn() {
       return this.$store.state.isCastAvailable
+    },
+    skipSilenceEnabled() {
+      return !!this.$store.getters['user/getUserSetting']('skipSilence')
     },
     isCasting() {
       return this.mediaPlayer === 'cast-player'
@@ -510,6 +522,16 @@ export default {
       this.currentPlaybackRate = speed
       this.updateTimestamp()
       AbsAudioPlayer.setPlaybackSpeed({ value: speed })
+    },
+    async setSkipSilence(enabled) {
+      console.log(`[AudioPlayer] Set Skip Silence: ${enabled}`)
+      this.$store.dispatch('user/updateUserSettings', { skipSilence: enabled })
+      try {
+        await AbsAudioPlayer.setSkipSilence({ value: enabled })
+      } catch (e) {
+        console.error('Failed to set skip silence', e)
+        this.$toast.error('Failed to update skip silence')
+      }
     },
     restart() {
       this.seek(0)
@@ -773,6 +795,8 @@ export default {
           this.playerSettings.scaleElapsedTimeBySpeed = !this.playerSettings.scaleElapsedTimeBySpeed
           this.updateTimestamp()
           this.savePlayerSettings()
+        } else if (action === 'skip_silence') {
+          this.setSkipSilence(!this.skipSilenceEnabled)
         } else if (action === 'lock') {
           this.playerSettings.lockUi = !this.playerSettings.lockUi
           this.savePlayerSettings()

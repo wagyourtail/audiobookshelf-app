@@ -48,6 +48,7 @@ class MediaManager(private var apiHandler: ApiHandler, var ctx: Context) {
   var serverLibraries = listOf<Library>()
 
   var userSettingsPlaybackRate:Float? = null
+  var userSettingsSkipSilence:Boolean? = null
 
   // Android Auto browses on the media browser service main thread, so the server pings
   // and authorize call must not run there or they block it and trigger an ANR
@@ -113,6 +114,29 @@ class MediaManager(private var apiHandler: ApiHandler, var ctx: Context) {
       }
     }
     return 1f
+  }
+
+  fun getSavedSkipSilence():Boolean {
+    if (userSettingsSkipSilence != null) {
+      return userSettingsSkipSilence ?: false
+    }
+
+    val sharedPrefs = ctx.getSharedPreferences("CapacitorStorage", Activity.MODE_PRIVATE)
+    if (sharedPrefs != null) {
+      val userSettingsPref = sharedPrefs.getString("userSettings", null)
+      if (userSettingsPref != null) {
+        try {
+          val userSettings = JSObject(userSettingsPref)
+          if (userSettings.has("skipSilence")) {
+            userSettingsSkipSilence = userSettings.getBoolean("skipSilence")
+            return userSettingsSkipSilence ?: false
+          }
+        } catch(je:JSONException) {
+          Log.e(tag, "Failed to parse userSettings JSON ${je.localizedMessage}")
+        }
+      }
+    }
+    return false
   }
 
   fun setSavedPlaybackRate(newRate: Float) {
