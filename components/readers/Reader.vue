@@ -7,7 +7,10 @@
           <span class="material-symbols text-3xl text-fg">chevron_left</span>
         </button>
         <div class="flex-grow" />
-        <button v-if="isComic || isEpub" type="button" class="inline-flex mx-2" @click.stop="clickTOCBtn">
+        <button v-if="canSearch" type="button" class="inline-flex mx-2" @click.stop="clickSearchBtn">
+          <span class="material-symbols text-2xl text-fg">search</span>
+        </button>
+        <button v-if="isComic || isEpub || isMobi" type="button" class="inline-flex mx-2" @click.stop="clickTOCBtn">
           <span class="material-symbols text-2xl text-fg">format_list_bulleted</span>
         </button>
         <button v-if="isEpub" type="button" class="inline-flex mx-2" @click.stop="clickSettingsBtn">
@@ -23,6 +26,20 @@
 
     <!-- ereader -->
     <component v-if="readerComponentName" ref="readerComponent" :is="readerComponentName" :url="ebookUrl" :library-item="selectedLibraryItem" :is-local="isLocal" :keep-progress="keepProgress" :showing-toolbar="showingToolbar" @touchstart="touchstart" @touchend="touchend" @loaded="readerLoaded" @hook:mounted="readerMounted" />
+
+    <!-- search match controls -->
+    <div v-if="hasActiveSearch" class="fixed left-1/2 z-40 flex -translate-x-1/2 items-center rounded-full border border-border bg-bg px-2 py-1 text-fg shadow-lg" :style="{ bottom: isPlayerOpen ? '160px' : '40px' }" @touchstart.stop @mousedown.stop @touchend.stop @mouseup.stop>
+      <button type="button" class="flex h-8 w-8 items-center justify-center" @click.stop="clearSearch">
+        <span class="material-symbols text-xl">close</span>
+      </button>
+      <button type="button" class="flex h-8 w-8 items-center justify-center" :disabled="isNavigatingSearchResults" @click.stop="goToPreviousSearchResult">
+        <span class="material-symbols text-2xl">expand_less</span>
+      </button>
+      <p class="min-w-12 text-center text-xs">{{ activeSearchMatchIndex + 1 }} / {{ searchResults.length }}</p>
+      <button type="button" class="flex h-8 w-8 items-center justify-center" :disabled="isNavigatingSearchResults" @click.stop="goToNextSearchResult">
+        <span class="material-symbols text-2xl">expand_more</span>
+      </button>
+    </div>
 
     <!-- table of contents modal -->
     <modals-fullscreen-modal v-model="showTOCModal" :theme="ereaderTheme">
@@ -49,6 +66,49 @@
           <div v-if="!chapters.length" class="flex h-full items-center justify-center">
             <p class="text-xl">{{ $strings.MessageNoChapters }}</p>
           </div>
+        </div>
+      </div>
+    </modals-fullscreen-modal>
+
+    <!-- search modal -->
+    <modals-fullscreen-modal v-model="showSearchModal" :theme="ereaderTheme">
+      <div class="flex items-end justify-between h-20 px-4 pb-2">
+        <h1 class="text-lg">{{ $strings.ButtonSearch }}</h1>
+        <button class="flex" @click.stop="showSearchModal = false">
+          <span class="material-symbols">close</span>
+        </button>
+      </div>
+
+      <div class="px-4 pb-2">
+        <form class="flex items-center" @submit.prevent="searchBook">
+          <ui-text-input v-model="searchQuery" :placeholder="$strings.ButtonSearch" prepend-icon="search" clearable class="flex-grow" />
+          <button type="submit" class="ml-2 flex h-9 w-9 items-center justify-center" :disabled="isLoadingSearchResults || searchQuery.trim().length < 2" :aria-label="$strings.ButtonSearch">
+            <svg v-if="isLoadingSearchResults" class="animate-spin" style="width: 24px; height: 24px" viewBox="0 0 24 24">
+              <path fill="currentColor" d="M12,4V2A10,10 0 0,0 2,12H4A8,8 0 0,1 12,4Z" />
+            </svg>
+            <span v-else class="material-symbols text-2xl">search</span>
+          </button>
+        </form>
+      </div>
+
+      <div class="w-full overflow-y-auto overflow-x-hidden h-full max-h-[calc(100vh-140px)]">
+        <div class="w-full h-full px-4">
+          <div v-if="isLoadingSearchResults" class="flex h-40 items-center justify-center">
+            <svg class="animate-spin" style="width: 32px; height: 32px" viewBox="0 0 24 24">
+              <path fill="currentColor" d="M12,4V2A10,10 0 0,0 2,12H4A8,8 0 0,1 12,4Z" />
+            </svg>
+          </div>
+          <div v-else-if="isSearching && !searchResults.length" class="flex h-40 items-center justify-center">
+            <p class="text-xl">{{ $strings.MessageNoResults }}</p>
+          </div>
+          <ul v-else-if="searchResults.length">
+            <li v-for="(searchResult, index) in searchResults" :key="searchResult.id" class="py-1">
+              <a href="#" class="opacity-80 hover:opacity-100" :class="{ 'font-bold opacity-100': index === activeSearchMatchIndex }" @click.prevent="goToSearchResult(index)">
+                <span v-if="searchResult.page" class="mr-2 rounded-sm border border-border px-1 text-xs opacity-70">{{ searchResult.page }}</span>
+                {{ searchResult.excerpt }}
+              </a>
+            </li>
+          </ul>
         </div>
       </div>
     </modals-fullscreen-modal>
@@ -141,9 +201,17 @@ export default {
       touchIdentifier: null,
       showingToolbar: false,
       showTOCModal: false,
+      showSearchModal: false,
       showSettingsModal: false,
       comicHasMetadata: false,
       chapters: [],
+      isSearching: false,
+      isLoadingSearchResults: false,
+      isNavigatingSearchResults: false,
+      searchResults: [],
+      searchQuery: '',
+      searchRequestId: 0,
+      activeSearchMatchIndex: -1,
       isInittingWatchVolume: false,
       ereaderSettings: {
         theme: 'dark',
@@ -163,9 +231,14 @@ export default {
       handler(newVal) {
         if (newVal) {
           this.comicHasMetadata = false
+          this.resetSearch()
+          this.searchQuery = ''
           this.registerListeners()
           this.hideToolbar()
         } else {
+          this.resetSearch()
+          this.showSearchModal = false
+          this.showTOCModal = false
           this.unregisterListeners()
           this.$showHideStatusBar(true)
         }
@@ -175,6 +248,11 @@ export default {
       // Closed player
       if (!newVal && oldVal) {
         this.initWatchVolume()
+      }
+    },
+    searchQuery(newVal) {
+      if (!newVal) {
+        this.resetSearch()
       }
     }
   },
@@ -316,6 +394,12 @@ export default {
     isComic() {
       return this.ebookFormat == 'cbz' || this.ebookFormat == 'cbr'
     },
+    canSearch() {
+      return this.isEpub || this.isMobi || this.isPdf
+    },
+    hasActiveSearch() {
+      return this.activeSearchMatchIndex >= 0 && this.searchResults.length > 0
+    },
     isLocal() {
       return !!this.ebookFile?.isLocal || !!this.ebookFile?.localFileId
     },
@@ -344,6 +428,79 @@ export default {
     }
   },
   methods: {
+    resetSearch() {
+      this.searchRequestId++
+      this.isSearching = false
+      this.isLoadingSearchResults = false
+      this.isNavigatingSearchResults = false
+      this.searchResults = []
+      this.activeSearchMatchIndex = -1
+      this.$refs.readerComponent?.clearSearch?.()
+    },
+    clearSearch() {
+      this.searchQuery = ''
+      this.resetSearch()
+    },
+    async searchBook() {
+      const query = this.searchQuery.trim()
+      if (query.length < 2) {
+        this.resetSearch()
+        return
+      }
+
+      const searchRequestId = ++this.searchRequestId
+      this.isSearching = true
+      this.isLoadingSearchResults = true
+      this.activeSearchMatchIndex = -1
+      this.$refs.readerComponent?.clearSearch?.()
+
+      try {
+        const searchResults = await this.$refs.readerComponent?.searchBook?.(query)
+        if (searchRequestId !== this.searchRequestId) return
+        this.searchResults = (searchResults || []).map((searchResult, index) => ({
+          ...searchResult,
+          id: searchResult.id || `search-result-${index}`
+        }))
+
+        if (this.searchResults.length) {
+          await this.goToSearchResult(0)
+        }
+      } catch (error) {
+        if (searchRequestId !== this.searchRequestId) return
+        console.error('Reader.searchBook failed:', error)
+        this.searchResults = []
+      } finally {
+        if (searchRequestId === this.searchRequestId) {
+          this.isLoadingSearchResults = false
+        }
+      }
+    },
+    async goToSearchResult(index) {
+      if (this.isNavigatingSearchResults) return
+      if (index < 0 || index >= this.searchResults.length) return
+
+      this.isNavigatingSearchResults = true
+      this.activeSearchMatchIndex = index
+      this.showSearchModal = false
+
+      try {
+        await this.$refs.readerComponent?.goToSearchMatch?.(this.searchResults[index])
+      } catch (error) {
+        console.error('Reader.goToSearchResult failed:', error)
+      } finally {
+        this.isNavigatingSearchResults = false
+      }
+    },
+    goToPreviousSearchResult() {
+      if (!this.searchResults.length) return
+      const previousIndex = (this.activeSearchMatchIndex - 1 + this.searchResults.length) % this.searchResults.length
+      this.goToSearchResult(previousIndex)
+    },
+    goToNextSearchResult() {
+      if (!this.searchResults.length) return
+      const nextIndex = (this.activeSearchMatchIndex + 1) % this.searchResults.length
+      this.goToSearchResult(nextIndex)
+    },
     settingsUpdated() {
       this.$refs.readerComponent?.updateSettings?.(this.ereaderSettings)
       localStorage.setItem('ereaderSettings', JSON.stringify(this.ereaderSettings))
@@ -367,6 +524,11 @@ export default {
     },
     clickMetadataBtn() {
       this.$refs.readerComponent?.clickShowInfoMenu()
+    },
+    clickSearchBtn() {
+      if (!this.canSearch) return
+      this.hideToolbar()
+      this.showSearchModal = true
     },
     clickTOCBtn() {
       this.hideToolbar()

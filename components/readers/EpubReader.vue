@@ -33,6 +33,7 @@ export default {
       totalLocations: 0,
       currentLocationNum: 0,
       currentLocationCfi: null,
+      activeSearchHighlightCfi: null,
       inittingDisplay: true,
       isRefreshingUI: false,
       ereaderSettings: {
@@ -140,6 +141,61 @@ export default {
     },
     goToChapter(href) {
       return this.rendition?.display(href)
+    },
+    /**
+     * Searches all spine items in the EPUB.
+     * @param {string} query - Text to search for
+     * @returns {Promise<Array<{cfi: string, excerpt: string}>>} Search results with navigable CFIs
+     */
+    async searchBook(query) {
+      if (!this.book) return []
+      await this.book.ready
+
+      const spineItems = this.book.spine?.spineItems || []
+      const searchResults = await Promise.all(
+        spineItems.map((item) =>
+          item
+            .load(this.book.load.bind(this.book))
+            .then(item.find.bind(item, query))
+            .catch((error) => {
+              console.error('EpubReader.searchBook section failed:', item.href, error)
+              return []
+            })
+            .finally(() => item.unload())
+        )
+      )
+      return [].concat(...searchResults)
+    },
+    /**
+     * Navigates to a search result and highlights its exact CFI range.
+     * @param {{cfi: string}} searchResult - Search result returned by searchBook
+     */
+    async goToSearchMatch(searchResult) {
+      if (!this.rendition || !searchResult?.cfi) return
+
+      this.clearSearch()
+      await this.rendition.display(searchResult.cfi)
+      await new Promise((resolve) => setTimeout(resolve, 0))
+
+      try {
+        this.rendition.annotations.highlight(searchResult.cfi, {}, undefined, 'abs-search-highlight', {
+          fill: '#facc15',
+          'fill-opacity': '0.4',
+          'mix-blend-mode': 'normal'
+        })
+        this.activeSearchHighlightCfi = searchResult.cfi
+      } catch (error) {
+        console.error('EpubReader.goToSearchMatch highlight failed:', error)
+      }
+    },
+    clearSearch() {
+      if (!this.activeSearchHighlightCfi || !this.rendition?.annotations) {
+        this.activeSearchHighlightCfi = null
+        return
+      }
+
+      this.rendition.annotations.remove(this.activeSearchHighlightCfi, 'highlight')
+      this.activeSearchHighlightCfi = null
     },
     prev() {
       if (this.rendition) {
