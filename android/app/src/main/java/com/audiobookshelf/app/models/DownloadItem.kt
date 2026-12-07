@@ -27,6 +27,10 @@ data class DownloadItem(
   val isInternalStorage
     get() = localFolder.id.startsWith("internal-")
 
+  /** Serialized for the frontend: true once the item can no longer make progress on its own. */
+  val hasTerminalFailure
+    get() = terminalFailureAt != null
+
   @get:JsonIgnore
   val isDownloadFinished
     get() = downloadItemParts.isNotEmpty() && downloadItemParts.all {
