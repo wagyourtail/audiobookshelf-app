@@ -65,6 +65,8 @@ const val SLEEP_TIMER_WAKE_UP_EXPIRATION = 120000L // 2m
 const val PLAYER_CAST = "cast-player"
 const val PLAYER_EXO = "exo-player"
 
+data class PlaybackQueueItemRef(val serverLibraryItemId: String?, val localLibraryItemId: String?)
+
 class PlayerNotificationService : MediaBrowserServiceCompat() {
 
   companion object {
@@ -119,7 +121,21 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
   private var channelName = "Audiobookshelf Channel"
 
   var currentPlaybackSession: PlaybackSession? = null
+  var isWebViewForeground: Boolean = true
   private var initialPlaybackRate: Float? = null
+
+  private val playbackEndWatchdogHandler = Handler(Looper.getMainLooper())
+  private var playbackEndFallbackTriggered = false
+  private val playbackQueueAdvanceHandler = Handler(Looper.getMainLooper())
+  private var playbackQueueAdvanceRunnable: Runnable? = null
+  private val playbackQueueItems = mutableListOf<PlaybackQueueItemRef>()
+  private val playbackEndWatchdogRunnable =
+          object : Runnable {
+            override fun run() {
+              checkPlaybackEndReached()
+              playbackEndWatchdogHandler.postDelayed(this, 500L)
+            }
+          }
 
   private val metadataScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
   private var metadataArtJob: Job? = null
@@ -188,6 +204,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
 
   // detach player
   override fun onDestroy() {
+    stopPlaybackEndWatchdog()
     try {
       val connectivityManager =
               getSystemService(ConnectivityManager::class.java) as ConnectivityManager
@@ -426,6 +443,9 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
           playWhenReady: Boolean,
           playbackRate: Float?
   ) {
+    stopPlaybackEndWatchdog()
+    cancelPlaybackQueueAdvance()
+
     if (!isStarted) {
       Log.i(tag, "preparePlayer: foreground service not started - Starting service --")
       Intent(ctx, PlayerNotificationService::class.java).also { intent ->
@@ -564,6 +584,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
       currentPlayer.setPlaybackSpeed(playbackRateToUse)
 
       currentPlayer.prepare()
+      startPlaybackEndWatchdog()
     } else if (castPlayer != null) {
       val currentTrackIndex = playbackSession.getCurrentTrackIndex()
       val currentTrackTime = playbackSession.getCurrentTrackTimeMs()
@@ -641,8 +662,76 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     }
   }
 
+  /** Stores queue/series items resolved by the WebView for native background fallback. */
+  fun setPlaybackQueueItems(items: List<PlaybackQueueItemRef>) {
+    playbackQueueItems.clear()
+    playbackQueueItems.addAll(items)
+    Log.d(tag, "setPlaybackQueueItems count=${playbackQueueItems.size}")
+  }
+
+  private fun cancelPlaybackQueueAdvance() {
+    playbackQueueAdvanceRunnable?.let { playbackQueueAdvanceHandler.removeCallbacks(it) }
+    playbackQueueAdvanceRunnable = null
+  }
+
+  /** Schedules native queue advancement as a fallback when WebView playback-end handling is asleep. */
+  private fun schedulePlaybackQueueAdvance() {
+    cancelPlaybackQueueAdvance()
+    if (isWebViewForeground) return
+    if (playbackQueueItems.isEmpty()) return
+    val endedSessionId = currentPlaybackSession?.id ?: return
+
+    val runnable = Runnable {
+      playbackQueueAdvanceRunnable = null
+      if (currentPlaybackSession?.id != endedSessionId) return@Runnable
+      advanceToPlaybackQueueNext()
+    }
+    playbackQueueAdvanceRunnable = runnable
+    playbackQueueAdvanceHandler.postDelayed(runnable, 1500L)
+  }
+
+  /** Starts the next pre-resolved item without depending on WebView JavaScript execution. */
+  private fun advanceToPlaybackQueueNext() {
+    if (playbackQueueItems.isEmpty()) return
+    val queueItem = playbackQueueItems.removeAt(0)
+    val localLibraryItemId = queueItem.localLibraryItemId
+    val serverLibraryItemId = queueItem.serverLibraryItemId
+    val playbackRate = mediaManager.getSavedPlaybackRate()
+
+    if (!localLibraryItemId.isNullOrEmpty()) {
+      val localLibraryItem = DeviceManager.dbManager.getLocalLibraryItem(localLibraryItemId)
+      if (localLibraryItem != null && localLibraryItem.hasTracks(ctx, null)) {
+        AbsLogger.info(tag, "advanceToPlaybackQueueNext: Starting local queued item $localLibraryItemId")
+        val playbackSession = localLibraryItem.getPlaybackSession(null, getDeviceInfo())
+        mediaProgressSyncer.stop {
+          PlayerListener.lazyIsPlaying = false
+          Handler(Looper.getMainLooper()).post { preparePlayer(playbackSession, true, playbackRate) }
+        }
+        return
+      }
+    }
+
+    if (!serverLibraryItemId.isNullOrEmpty()) {
+      AbsLogger.info(tag, "advanceToPlaybackQueueNext: Starting server queued item $serverLibraryItemId")
+      val playItemRequestPayload = getPlayItemRequestPayload(false)
+      mediaProgressSyncer.stop {
+        apiHandler.playLibraryItem(serverLibraryItemId, null, playItemRequestPayload) { playbackSession ->
+          if (playbackSession == null) {
+            AbsLogger.error(tag, "advanceToPlaybackQueueNext: Server play request failed for $serverLibraryItemId")
+          } else {
+            Handler(Looper.getMainLooper()).post {
+              PlayerListener.lazyIsPlaying = false
+              preparePlayer(playbackSession, true, playbackRate)
+            }
+          }
+        }
+      }
+    }
+  }
+
   fun handlePlaybackEnded() {
     Log.d(tag, "handlePlaybackEnded")
+    schedulePlaybackQueueAdvance()
     if (isAndroidAuto && currentPlaybackSession?.isPodcastEpisode == true) {
       Log.d(tag, "Podcast playback ended on android auto")
       val libraryItem = currentPlaybackSession?.libraryItem ?: return
@@ -817,6 +906,45 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
 
   fun getDuration(): Long {
     return currentPlaybackSession?.totalDurationMs ?: 0L
+  }
+
+  /** Starts the playback-end watchdog for a newly prepared playback session. */
+  private fun startPlaybackEndWatchdog() {
+    playbackEndFallbackTriggered = false
+    playbackEndWatchdogHandler.removeCallbacks(playbackEndWatchdogRunnable)
+    playbackEndWatchdogHandler.postDelayed(playbackEndWatchdogRunnable, 500L)
+  }
+
+  /** Stops the playback-end watchdog. */
+  private fun stopPlaybackEndWatchdog() {
+    playbackEndWatchdogHandler.removeCallbacks(playbackEndWatchdogRunnable)
+  }
+
+  /**
+   * Emits ENDED when playback reaches the session duration without ExoPlayer entering STATE_ENDED.
+   * Some playback speed/silence-skipping paths can leave ExoPlayer stuck READY or paused at the end.
+   */
+  private fun checkPlaybackEndReached() {
+    if (currentPlayer !== mPlayer) return
+    if (currentPlayer.playbackState == Player.STATE_ENDED) return
+
+    val duration = getDuration()
+    if (duration <= 0) return
+
+    val currentTime = getCurrentTime()
+    if (currentTime < duration - 1000L) {
+      playbackEndFallbackTriggered = false
+      return
+    }
+    if (currentTime < duration) return
+
+    if (!playbackEndFallbackTriggered) {
+      playbackEndFallbackTriggered = true
+      Log.w(tag, "Playback reached session duration without STATE_ENDED; emitting ENDED")
+      currentPlayer.pause()
+      sendClientMetadata(PlayerState.ENDED)
+      handlePlaybackEnded()
+    }
   }
 
   fun getCurrentPlaybackSessionCopy(): PlaybackSession? {
@@ -1033,6 +1161,8 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
 
   fun closePlayback(calledOnError: Boolean? = false) {
     Log.d(tag, "closePlayback")
+    stopPlaybackEndWatchdog()
+    cancelPlaybackQueueAdvance()
     val config = DeviceManager.serverConnectionConfig
 
     val isLocal = mediaProgressSyncer.currentIsLocal

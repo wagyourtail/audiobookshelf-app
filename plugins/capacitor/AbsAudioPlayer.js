@@ -85,6 +85,11 @@ class AbsAudioPlayerWeb extends WebPlugin {
   }
 
   // PluginMethod
+  async setPlaybackQueueItems() {
+    return null
+  }
+
+  // PluginMethod
   async playPause() {
     if (!this.player) return
     if (this.player.ended) {

@@ -364,8 +364,15 @@ class DbManager {
   fun getPlaybackSessions(): List<PlaybackSession> {
     val sessions: MutableList<PlaybackSession> = mutableListOf()
     Paper.book("playbackSession").allKeys.forEach { playbackSessionId ->
-      Paper.book("playbackSession").read<PlaybackSession>(playbackSessionId)?.let {
-        sessions.add(it)
+      try {
+        Paper.book("playbackSession").read<PlaybackSession>(playbackSessionId)?.let {
+          sessions.add(it)
+        }
+      } catch (error: Exception) {
+        // A process kill during a write can leave a Kryo record unreadable. Remove only that
+        // corrupted record so session synchronization does not crash the whole app.
+        Log.e(tag, "getPlaybackSessions: Removing unreadable playback session $playbackSessionId", error)
+        Paper.book("playbackSession").delete(playbackSessionId)
       }
     }
     return sessions

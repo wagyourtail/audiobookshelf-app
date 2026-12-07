@@ -100,7 +100,7 @@
             <span class="material-symbols text-3xl leading-none">forward_media</span>
             <span v-if="showFullscreen" class="jump-label text-[10px] font-semibold leading-tight">{{ jumpForwardLabel }}</span>
           </div>
-          <span v-show="showFullscreen && !playerSettings.lockUi" class="material-symbols next-icon text-fg cursor-pointer" :class="nextChapter && !showLoadingState ? 'text-opacity-75' : 'text-opacity-10'" @click.stop="jumpNextChapter">last_page</span>
+          <span v-show="showFullscreen && !playerSettings.lockUi" class="material-symbols next-icon text-fg cursor-pointer" :class="(nextChapter || canJumpNextQueueItem) && !showLoadingState ? 'text-opacity-75' : 'text-opacity-10'" @click.stop="jumpNextChapter">last_page</span>
         </div>
       </div>
 
@@ -124,6 +124,8 @@
 
     <!-- Chapters modal - lists chapters for navigation -->
     <modals-chapters-modal v-model="showChapterModal" :current-chapter="currentChapter" :chapters="chapters" :playback-rate="currentPlaybackRate" @select="selectChapter" />
+    <!-- Playback queue modal - explicit queue plus automatic series continuation -->
+    <modals-playback-queue-modal v-model="showPlaybackQueueModal" :items="playbackQueueItems" :implicit-items="implicitQueueItems" @remove="removePlaybackQueueItem" @move="movePlaybackQueueItem" @clear="clearPlaybackQueue" />
     <!-- More menu dialog - player settings and options -->
     <modals-dialog v-model="showMoreMenuDialog" :items="menuItems" width="80vw" @action="clickMenuAction" />
   </div>
@@ -154,6 +156,8 @@ export default {
       windowWidth: 0,
       playbackSession: null,
       showChapterModal: false,
+      showPlaybackQueueModal: false,
+      lastPlayerState: null,
       showFullscreen: false,
       totalDuration: 0,
       currentPlaybackRate: 1,
@@ -214,6 +218,14 @@ export default {
           text: this.$strings.ButtonHistory,
           value: 'history',
           icon: 'history'
+        })
+      }
+
+      if (!this.isPodcast) {
+        items.push({
+          text: this.$strings.LabelShowQueue,
+          value: 'up_next',
+          icon: 'queue_music'
         })
       }
 
@@ -299,6 +311,12 @@ export default {
         return 190 * heightScale
       }
     },
+    playbackQueueItems() {
+      return this.$store.state.playerQueue.items
+    },
+    implicitQueueItems() {
+      return this.$store.state.playerQueue.implicitItems
+    },
     showLoadingState() {
       return this.isLoading || this.isCheckingServerProgress
     },
@@ -365,6 +383,11 @@ export default {
     nextChapter() {
       if (!this.chapters.length) return
       return this.chapters.find((c) => Number(Number(c.start).toFixed(2)) > this.currentTime)
+    },
+    canJumpNextQueueItem() {
+      if (!this.playbackQueueItems.length && !this.implicitQueueItems.length) return false
+      if (!this.chapters.length) return true
+      return !this.nextChapter
     },
     currentChapterTitle() {
       return this.currentChapter?.title || ''
@@ -441,6 +464,21 @@ export default {
       if (!this.chapters.length) return
       this.showChapterModal = true
     },
+    removePlaybackQueueItem(queueItemId) {
+      this.$store.dispatch('playerQueue/removeItem', queueItemId)
+    },
+    movePlaybackQueueItem(payload) {
+      this.$store.dispatch('playerQueue/moveItem', payload)
+    },
+    async clearPlaybackQueue() {
+      const { value } = await Dialog.confirm({
+        title: this.$strings.HeaderConfirm,
+        message: this.$strings.MessageConfirmClearPlaybackQueue
+      })
+      if (value) {
+        await this.$store.dispatch('playerQueue/clear')
+      }
+    },
     async coverImageLoaded(fullCoverUrl) {
       if (!fullCoverUrl) return
       const avg = await getAverageColorFromCoverUrl(this, fullCoverUrl)
@@ -493,13 +531,17 @@ export default {
     async jumpNextChapter() {
       await this.$hapticsImpact()
       if (this.showLoadingState) return
-      if (!this.nextChapter) return
-      this.seek(this.nextChapter.start)
+      if (this.nextChapter) {
+        this.seek(this.nextChapter.start)
+      } else if (this.canJumpNextQueueItem) {
+        this.$emit('playNextQueueItem')
+      }
     },
     async jumpChapterStart() {
       await this.$hapticsImpact()
       if (this.showLoadingState) return
       if (!this.currentChapter) {
+        if (this.currentTime <= 4) return this.$emit('playPreviousQueueItem')
         return this.restart()
       }
 
@@ -509,6 +551,8 @@ export default {
         if (currChapterIndex > 0) {
           const prevChapter = this.chapters[currChapterIndex - 1]
           this.seek(prevChapter.start)
+        } else {
+          this.$emit('playPreviousQueueItem')
         }
       } else {
         this.seek(this.currentChapter.start)
@@ -791,6 +835,8 @@ export default {
         if (action === 'history') {
           this.$router.push(`/media/${this.mediaId}/history?title=${this.title}`)
           this.showFullscreen = false
+        } else if (action === 'up_next') {
+          this.showPlaybackQueueModal = true
         } else if (action === 'scale_elapsed_time') {
           this.playerSettings.scaleElapsedTimeBySpeed = !this.playerSettings.scaleElapsedTimeBySpeed
           this.updateTimestamp()
@@ -842,6 +888,7 @@ export default {
       this.$store.commit('setPlaybackSession', null)
       this.showFullscreen = false
       this.isEnded = false
+      this.lastPlayerState = null
       this.isLoading = false
       this.playbackSession = null
     },
@@ -894,8 +941,12 @@ export default {
 
       if (data.playerState === 'ENDED') {
         console.log('[AudioPlayer] Playback ended')
+        if (this.lastPlayerState && this.lastPlayerState !== 'ENDED') {
+          this.$emit('playbackEnded')
+        }
       }
       this.isEnded = data.playerState === 'ENDED'
+      this.lastPlayerState = data.playerState
 
       console.log('received metadata update', data)
 
@@ -907,6 +958,7 @@ export default {
       this.playbackSession = playbackSession
 
       this.isEnded = false
+      this.lastPlayerState = null
       this.isLoading = true
       this.syncStatus = 0
       this.$store.commit('setPlaybackSession', this.playbackSession)

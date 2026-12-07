@@ -133,6 +133,7 @@ import draggable from 'vuedraggable'
 import { Capacitor } from '@capacitor/core'
 import { Dialog } from '@capacitor/dialog'
 import { AbsFileSystem } from '@/plugins/capacitor'
+import { createBookQueueItem } from '@/utils/playbackQueue'
 
 export default {
   components: {
@@ -247,13 +248,25 @@ export default {
         }
         return items
       } else {
-        return [
-          {
-            text: this.$strings.ButtonDeleteLocalItem,
-            value: 'delete',
-            icon: 'delete'
-          }
-        ]
+        const items = []
+        if (!this.isPodcast && this.audioTracks.length) {
+          items.push({
+            text: this.$strings.LabelAddToPlaybackQueue,
+            value: 'playback-queue',
+            icon: 'playlist_add'
+          })
+          items.push({
+            text: this.$strings.LabelQueueAfterSeries,
+            value: 'playback-queue-after-series',
+            icon: 'playlist_add'
+          })
+        }
+        items.push({
+          text: this.$strings.ButtonDeleteLocalItem,
+          value: 'delete',
+          icon: 'delete'
+        })
+        return items
       }
     },
     playerIsStartingPlayback() {
@@ -345,6 +358,10 @@ export default {
 
       if (action == 'delete') {
         this.deleteItem()
+      } else if (action == 'playback-queue') {
+        this.addToPlaybackQueue()
+      } else if (action == 'playback-queue-after-series') {
+        this.addToPlaybackQueue(true)
       } else if (action == 'track-delete') {
         if (this.isPodcast) this.deleteEpisode()
         else this.deleteTrack()
@@ -352,6 +369,20 @@ export default {
         this.playEpisode()
       }
       this.showDialog = false
+    },
+    async addToPlaybackQueue(afterSeries = false) {
+      const queueItem = createBookQueueItem(this.localLibraryItem, {
+        serverAddress: this.$store.getters['user/getServerAddress'],
+        serverConnectionConfigId: this.$store.getters['user/getServerConnectionConfigId']
+      })
+      if (!queueItem) return
+
+      const result = await this.$store.dispatch(afterSeries ? 'playerQueue/addItemAfterSeries' : 'playerQueue/addItem', queueItem)
+      if (result.added) {
+        this.$toast.success(this.$strings.ToastAddedToPlaybackQueue)
+      } else {
+        this.$toast.info(this.$strings.ToastAlreadyInPlaybackQueue)
+      }
     },
     getLocalFileForTrack(localFileId) {
       return this.localFiles.find((lf) => lf.id == localFileId)

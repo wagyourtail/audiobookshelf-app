@@ -9,6 +9,7 @@
 <script>
 import { Dialog } from '@capacitor/dialog'
 import { AbsFileSystem } from '@/plugins/capacitor'
+import { createBookQueueItem } from '@/utils/playbackQueue'
 
 export default {
   props: {
@@ -78,6 +79,19 @@ export default {
             icon: 'backspace'
           })
         }
+      }
+
+      if (!this.isPodcast && this.numTracks) {
+        items.push({
+          text: this.$strings.LabelAddToPlaybackQueue,
+          value: 'playbackQueue',
+          icon: 'playlist_add'
+        })
+        items.push({
+          text: this.$strings.LabelQueueAfterSeries,
+          value: 'playbackQueueAfterSeries',
+          icon: 'playlist_add'
+        })
       }
 
       if ((!this.isPodcast && this.serverLibraryItemId) || (this.episode && this.serverEpisodeId)) {
@@ -216,6 +230,9 @@ export default {
     tracks() {
       return this.media.tracks || []
     },
+    numTracks() {
+      return this.media.numTracks ?? this.tracks.length
+    },
     episodes() {
       return this.media.episodes || []
     },
@@ -276,6 +293,10 @@ export default {
       } else if (action === 'playlist') {
         this.$store.commit('globals/setSelectedPlaylistItems', [{ libraryItem: this.libraryItem, episode: this.episode }])
         this.$store.commit('globals/setShowPlaylistsAddCreateModal', true)
+      } else if (action === 'playbackQueue') {
+        this.addToPlaybackQueue()
+      } else if (action === 'playbackQueueAfterSeries') {
+        this.addToPlaybackQueue(true)
       } else if (action === 'removeFromPlaylist') {
         this.removeFromPlaylistClick()
       } else if (action === 'markFinished') {
@@ -295,6 +316,21 @@ export default {
         this.showSendEbookDevicesModal = true
       } else if (action === 'openWebClient') {
         this.$store.dispatch('user/openWebClient', `/item/${this.serverLibraryItemId}`)
+      }
+    },
+    async addToPlaybackQueue(afterSeries = false) {
+      const queueItem = createBookQueueItem(this.libraryItem, {
+        localLibraryItem: this.localLibraryItem,
+        serverAddress: this.$store.getters['user/getServerAddress'],
+        serverConnectionConfigId: this.$store.getters['user/getServerConnectionConfigId']
+      })
+      if (!queueItem) return
+
+      const result = await this.$store.dispatch(afterSeries ? 'playerQueue/addItemAfterSeries' : 'playerQueue/addItem', queueItem)
+      if (result.added) {
+        this.$toast.success(this.$strings.ToastAddedToPlaybackQueue)
+      } else {
+        this.$toast.info(this.$strings.ToastAlreadyInPlaybackQueue)
       }
     },
     async toggleFinished() {

@@ -8,6 +8,7 @@ import com.audiobookshelf.app.data.*
 import com.audiobookshelf.app.device.DeviceManager
 import com.audiobookshelf.app.media.MediaEventManager
 import com.audiobookshelf.app.player.CastManager
+import com.audiobookshelf.app.player.PlaybackQueueItemRef
 import com.audiobookshelf.app.player.PlayerListener
 import com.audiobookshelf.app.player.PlayerNotificationService
 import com.audiobookshelf.app.server.ApiHandler
@@ -63,8 +64,9 @@ class AbsAudioPlayer : Plugin() {
         }
 
         override fun onMetadata(metadata: PlaybackMetadata) {
-          // Skip frequent metadata updates when app is backgrounded to prevent event queue buildup
-          if (!isInForeground) return
+          // Skip frequent metadata updates when app is backgrounded to prevent event queue buildup.
+          // ENDED is rare and required for background queue/series continuation.
+          if (!isInForeground && metadata.playerState != PlayerState.ENDED) return
           notifyListeners("onMetadata", JSObject(jacksonMapper.writeValueAsString(metadata)))
         }
 
@@ -135,16 +137,24 @@ class AbsAudioPlayer : Plugin() {
   override fun handleOnPause() {
     super.handleOnPause()
     isInForeground = false
+    if (::playerNotificationService.isInitialized) playerNotificationService.isWebViewForeground = false
   }
 
   override fun handleOnResume() {
     super.handleOnResume()
     isInForeground = true
+    if (::playerNotificationService.isInitialized) playerNotificationService.isWebViewForeground = true
 
     // Send current state to UI after resume to sync up (with small delay to let WebView fully resume)
     if (::playerNotificationService.isInitialized && playerNotificationService.currentPlaybackSession != null) {
       Handler(Looper.getMainLooper()).postDelayed({
-        playerNotificationService.sendClientMetadata(PlayerState.READY)
+        val playerState = when (playerNotificationService.currentPlayer.playbackState) {
+          com.google.android.exoplayer2.Player.STATE_ENDED -> PlayerState.ENDED
+          com.google.android.exoplayer2.Player.STATE_BUFFERING -> PlayerState.BUFFERING
+          com.google.android.exoplayer2.Player.STATE_READY -> PlayerState.READY
+          else -> PlayerState.IDLE
+        }
+        playerNotificationService.sendClientMetadata(playerState)
         playerNotificationService.sleepTimerManager.sendCurrentSleepTimerState()
         playerNotificationService.mediaProgressSyncer.currentLocalMediaProgress?.let {
           playerNotificationService.clientEventEmitter?.onLocalMediaProgressUpdate(it)
@@ -289,6 +299,24 @@ class AbsAudioPlayer : Plugin() {
           }
         }
       }
+    }
+  }
+
+  @PluginMethod
+  fun setPlaybackQueueItems(call: PluginCall) {
+    val items = mutableListOf<PlaybackQueueItemRef>()
+    val itemsArray = call.getArray("items")
+    if (itemsArray != null) {
+      for (index in 0 until itemsArray.length()) {
+        val item = itemsArray.optJSONObject(index) ?: continue
+        val serverLibraryItemId = item.optString("serverLibraryItemId").takeIf { it.isNotEmpty() }
+        val localLibraryItemId = item.optString("localLibraryItemId").takeIf { it.isNotEmpty() }
+        items.add(PlaybackQueueItemRef(serverLibraryItemId, localLibraryItemId))
+      }
+    }
+    Handler(Looper.getMainLooper()).post {
+      playerNotificationService.setPlaybackQueueItems(items)
+      call.resolve()
     }
   }
 
