@@ -67,15 +67,16 @@ export default {
     },
     async init() {
       const localFolders = (await this.$db.getLocalFolders()) || []
+      const showInternal = this.$store.getters['user/getUserSetting']('showInternalStorageOption') !== false
 
-      if (!localFolders.some((lf) => lf.id === `internal-${this.mediaType}`)) {
+      if (showInternal && !localFolders.some((lf) => lf.id === `internal-${this.mediaType}`)) {
         localFolders.push({
           id: `internal-${this.mediaType}`,
           name: this.$strings.LabelInternalAppStorage,
           mediaType: this.mediaType
         })
       }
-      this.localFolders = localFolders.filter((lf) => lf.mediaType == this.mediaType)
+      this.localFolders = localFolders.filter((lf) => lf.mediaType == this.mediaType && (showInternal || !lf.id.startsWith('internal-')))
     }
   },
   mounted() {}
